@@ -5,7 +5,6 @@ use crate::{
 };
 use std::string::String;
 use thiserror::Error;
-use tokio_serial::SerialStream;
 use ziggurat_ieee_802154::FrameBytes;
 use ziggurat_ieee_802154::types::Eui64;
 
@@ -13,12 +12,17 @@ use crate::priority_lock::PriorityLock;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc;
 use tokio::time::{Duration, timeout};
 
-/// A local serial link answers in milliseconds; anything beyond this is a failure.
+/// A link to the RCP: a serial port or a TCP socket. Boxed so [`SpinelClient`] stays
+/// transport-agnostic regardless of which one a caller opens.
+pub trait RcpTransport: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> RcpTransport for T {}
+
+/// A local link answers in milliseconds; anything beyond this is a failure.
 const TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Consecutive command timeouts before the RCP is presumed wedged and the
@@ -228,9 +232,8 @@ pub enum SpinelError {
 
 /// The writer half of the port plus its serialization scratch: frames go out one at a
 /// time, so two persistent buffers cover every TX without per-frame allocation.
-#[derive(Debug)]
 struct SpinelWriter {
-    port: WriteHalf<SerialStream>,
+    port: WriteHalf<Box<dyn RcpTransport>>,
     frame_scratch: Vec<u8>,
     hdlc_scratch: Vec<u8>,
 }
@@ -254,10 +257,9 @@ impl Default for TxPriority {
     }
 }
 
-#[derive(Debug)]
 pub struct SpinelClient {
     /// The reader half of the port, owned by the task spawned in `spawn_reader`.
-    reader: Mutex<Option<ReadHalf<SerialStream>>>,
+    reader: Mutex<Option<ReadHalf<Box<dyn RcpTransport>>>>,
     /// The writer half of the port. The mutex also serializes outbound HDLC writes so
     /// concurrent commands cannot interleave partial frames inside the byte stream.
     writer: AsyncMutex<SpinelWriter>,
@@ -273,7 +275,7 @@ pub struct SpinelClient {
 }
 
 impl SpinelClient {
-    pub fn new(port: SerialStream) -> Self {
+    pub fn new(port: Box<dyn RcpTransport>) -> Self {
         let (reader, writer) = tokio::io::split(port);
 
         Self {
@@ -312,8 +314,9 @@ impl SpinelClient {
 
     /// Start a reading loop to parse and handle inbound frames.
     ///
-    /// Serial death (USB yank, EOF) exits the whole process: the supervisor (Docker)
-    /// restarts us. A half-dead process with a deaf radio is the worst failure mode.
+    /// Transport death (USB yank, EOF, dropped TCP connection) exits the whole process:
+    /// the supervisor (Docker) restarts us. A half-dead process with a deaf radio is the
+    /// worst failure mode.
     pub fn spawn_reader(&self) {
         let mut reader = self
             .reader
@@ -333,11 +336,11 @@ impl SpinelClient {
                         protocol.handle_inbound_bytes(&buffer[..n])
                     }
                     Ok(_) => {
-                        tracing::error!("Serial port EOF, exiting");
+                        tracing::error!("RCP transport EOF, exiting");
                         std::process::exit(1);
                     }
                     Err(e) => {
-                        tracing::error!("Serial port read failed ({e}), exiting");
+                        tracing::error!("RCP transport read failed ({e}), exiting");
                         std::process::exit(1);
                     }
                 }

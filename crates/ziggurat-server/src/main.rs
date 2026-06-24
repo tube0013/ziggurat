@@ -5,8 +5,8 @@ use serde_json::json;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, UnixListener};
-use tokio::sync::{broadcast, mpsc};
+use tokio::net::{TcpListener, TcpStream, UnixListener};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio_serial::{FlowControl, SerialPortBuilderExt};
 use tokio_tungstenite::tungstenite::Message;
@@ -22,7 +22,7 @@ use ziggurat_driver::zigbee_stack::{
 };
 use ziggurat_driver::ziggurat_ieee_802154::types::{Eui64, Key, Nwk, PanId};
 use ziggurat_phy_spinel::SpinelPhy;
-use ziggurat_spinel::client::SpinelClient;
+use ziggurat_spinel::client::{RcpTransport, SpinelClient};
 use ziggurat_zigbee::aps::frame::ApsDeliveryMode;
 
 const PROTOCOL_VERSION: u32 = 1;
@@ -311,11 +311,12 @@ fn notification_to_message(notification_event: ZigbeeNotification) -> serde_json
 }
 
 pub struct ZigguratServer {
-    serial: SerialConfig,
-    /// The radio transport owns the serial port for the lifetime of the process: it is
+    rcp: RcpConfig,
+    /// The radio transport owns the connection for the lifetime of the process: it is
     /// opened lazily by the first command that needs it and never reopened, so stack
-    /// replacement cannot race a straggling port handle (`EBUSY`)
-    phy: Mutex<Option<Arc<SpinelPhy>>>,
+    /// replacement cannot race a straggling port handle (`EBUSY`) or open a second TCP
+    /// connection
+    phy: AsyncMutex<Option<Arc<SpinelPhy>>>,
     stack: Mutex<Option<Arc<ZigbeeStack<SpinelPhy>>>>,
     /// The server-level notification hub: connections subscribe to it, and it
     /// survives stack replacement (the forwarder task is swapped instead)
@@ -324,14 +325,14 @@ pub struct ZigguratServer {
 }
 
 impl ZigguratServer {
-    /// The serial port is not opened and the Zigbee stack is not created until a
+    /// The RCP transport is not opened and the Zigbee stack is not created until a
     /// client sends a command that needs them.
-    pub fn new(serial: SerialConfig) -> Self {
+    pub fn new(rcp: RcpConfig) -> Self {
         let (notification_tx, _) = broadcast::channel(NOTIFICATION_HUB_DEPTH);
 
         Self {
-            serial,
-            phy: Mutex::new(None),
+            rcp,
+            phy: AsyncMutex::new(None),
             stack: Mutex::new(None),
             notification_tx,
             notification_forwarder: Mutex::new(None),
@@ -393,23 +394,19 @@ impl ZigguratServer {
         self.stack.lock().unwrap().clone()
     }
 
-    /// The process-lifetime radio transport, opening the serial port on first use.
-    fn phy(&self) -> Result<Arc<SpinelPhy>, tokio_serial::Error> {
-        let mut phy = self.phy.lock().unwrap();
+    /// The process-lifetime radio transport, opening the connection on first use. Held
+    /// locked across the open so two concurrent first-callers cannot race into opening
+    /// the port or connection twice.
+    async fn phy(&self) -> std::io::Result<Arc<SpinelPhy>> {
+        let mut phy = self.phy.lock().await;
 
         if let Some(phy) = &*phy {
             return Ok(phy.clone());
         }
 
-        // Without flow control the RCP's UART drops bytes under load, corrupting
-        // host->RCP frames ("Framing error" + command timeout)
-        let port = tokio_serial::new(&self.serial.device, self.serial.baudrate)
-            .flow_control(self.serial.flow_control.into())
-            .open_native_async()?;
-
-        let new_phy = Arc::new(SpinelPhy::new(Arc::new(SpinelClient::new(port))));
+        let transport = open_transport(&self.rcp).await?;
+        let new_phy = Arc::new(SpinelPhy::new(Arc::new(SpinelClient::new(transport))));
         *phy = Some(new_phy.clone());
-        drop(phy);
 
         Ok(new_phy)
     }
@@ -584,9 +581,9 @@ impl ZigguratServer {
         }
 
         tracing::info!("Initializing Zigbee stack with new settings...");
-        let phy = match self.phy() {
+        let phy = match self.phy().await {
             Ok(p) => p,
-            Err(e) => return error_response(id, "serial_port_error", e),
+            Err(e) => return error_response(id, "transport_error", e),
         };
 
         let (stack, mut stack_notification_rx) = ZigbeeStack::new(
@@ -738,9 +735,9 @@ impl ZigguratServer {
     /// Reads the radio's factory-programmed EUI64, which a client needs before it can
     /// form a network with `configure`.
     async fn handle_get_hw_address(&self, id: u64) -> serde_json::Value {
-        let phy = match self.phy() {
+        let phy = match self.phy().await {
             Ok(p) => p,
-            Err(e) => return error_response(id, "serial_port_error", e),
+            Err(e) => return error_response(id, "transport_error", e),
         };
 
         match phy.hw_address().await {
@@ -983,10 +980,31 @@ impl From<FlowControlMode> for FlowControl {
 }
 
 #[derive(Debug)]
-pub struct SerialConfig {
+pub struct RcpConfig {
     device: String,
     baudrate: u32,
     flow_control: FlowControlMode,
+}
+
+/// Connects to the RCP per `rcp.device`: a `tcp://host:port` address for a raw TCP
+/// socket (e.g. a network-attached RCP or a `ser2net`-style serial-to-TCP bridge), or a
+/// path for a local serial device.
+async fn open_transport(rcp: &RcpConfig) -> std::io::Result<Box<dyn RcpTransport>> {
+    if let Some(addr) = rcp.device.strip_prefix("tcp://") {
+        let stream = TcpStream::connect(addr).await?;
+        // The Spinel control plane is latency-sensitive request/response traffic in
+        // small frames; Nagle's algorithm would needlessly delay them.
+        stream.set_nodelay(true)?;
+        return Ok(Box::new(stream));
+    }
+
+    // Without flow control the RCP's UART drops bytes under load, corrupting
+    // host->RCP frames ("Framing error" + command timeout)
+    let port = tokio_serial::new(&rcp.device, rcp.baudrate)
+        .flow_control(rcp.flow_control.into())
+        .open_native_async()
+        .map_err(std::io::Error::other)?;
+    Ok(Box::new(port))
 }
 
 #[derive(Debug, Parser)]
@@ -995,15 +1013,16 @@ pub struct SerialConfig {
     about = "Host-side Zigbee stack speaking Spinel to an 802.15.4 RCP"
 )]
 struct Args {
-    /// Serial device of the 802.15.4 RCP
+    /// RCP transport: a serial device path, or `tcp://host:port` for a raw TCP socket
     #[arg(long)]
     device: String,
 
-    /// Serial baudrate
+    /// Serial baudrate; ignored for a `tcp://` device
     #[arg(long, default_value_t = 460_800)]
     baudrate: u32,
 
-    /// Serial flow control; the RCP UART drops bytes under load without it
+    /// Serial flow control; the RCP UART drops bytes under load without it. Ignored
+    /// for a `tcp://` device
     #[arg(long, value_enum, default_value_t = FlowControlMode::Hardware)]
     flow_control: FlowControlMode,
 
@@ -1028,7 +1047,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with(fmt::layer().with_filter(filter))
             .init();
 
-        let server = Arc::new(ZigguratServer::new(SerialConfig {
+        let server = Arc::new(ZigguratServer::new(RcpConfig {
             device: args.device,
             baudrate: args.baudrate,
             flow_control: args.flow_control,
@@ -1038,4 +1057,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FlowControlMode, RcpConfig, open_transport};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn open_transport_connects_to_a_tcp_device() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+
+        let rcp = RcpConfig {
+            device: format!("tcp://{addr}"),
+            baudrate: 115_200,
+            flow_control: FlowControlMode::None,
+        };
+
+        open_transport(&rcp)
+            .await
+            .expect("tcp:// device should connect over TCP");
+    }
+
+    #[tokio::test]
+    async fn open_transport_rejects_an_unreachable_tcp_device() {
+        // Port 0 is never a valid connect target, so this fails fast without relying on
+        // a real port being closed.
+        let rcp = RcpConfig {
+            device: "tcp://127.0.0.1:0".to_string(),
+            baudrate: 115_200,
+            flow_control: FlowControlMode::None,
+        };
+
+        assert!(
+            open_transport(&rcp).await.is_err(),
+            "connecting to port 0 should fail"
+        );
+    }
 }
