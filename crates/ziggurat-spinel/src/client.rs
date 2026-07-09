@@ -22,7 +22,7 @@ use tokio::time::{Duration, timeout};
 pub trait RcpTransport: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> RcpTransport for T {}
 
-/// A local link answers in milliseconds; anything beyond this is a failure.
+/// A local serial link answers in milliseconds; anything beyond this is a failure.
 const TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Consecutive command timeouts before the RCP is presumed wedged and the
@@ -314,9 +314,8 @@ impl SpinelClient {
 
     /// Start a reading loop to parse and handle inbound frames.
     ///
-    /// Transport death (USB yank, EOF, dropped TCP connection) exits the whole process:
-    /// the supervisor (Docker) restarts us. A half-dead process with a deaf radio is the
-    /// worst failure mode.
+    /// Serial death (USB yank, EOF) exits the whole process: the supervisor (Docker)
+    /// restarts us. A half-dead process with a deaf radio is the worst failure mode.
     pub fn spawn_reader(&self) {
         let mut reader = self
             .reader
@@ -336,11 +335,11 @@ impl SpinelClient {
                         protocol.handle_inbound_bytes(&buffer[..n])
                     }
                     Ok(_) => {
-                        tracing::error!("RCP transport EOF, exiting");
+                        tracing::error!("Serial port EOF, exiting");
                         std::process::exit(1);
                     }
                     Err(e) => {
-                        tracing::error!("RCP transport read failed ({e}), exiting");
+                        tracing::error!("Serial port read failed ({e}), exiting");
                         std::process::exit(1);
                     }
                 }

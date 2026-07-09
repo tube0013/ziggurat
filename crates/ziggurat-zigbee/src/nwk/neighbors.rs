@@ -531,7 +531,7 @@ impl Neighbors {
             if neighbor.outgoing_cost > 0
                 && neighbor.last_link_status_timestamp + self.max_age <= now
             {
-                neighbor.lqas.truncate(0);
+                neighbor.lqas.clear();
                 neighbor.outgoing_cost = 0;
                 stale_neighbors.push(neighbor.network_address);
 
